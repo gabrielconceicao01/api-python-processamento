@@ -1,20 +1,34 @@
 import os
+import json
 from flask import Flask, jsonify
-from google.cloud import storage
+import firebase_admin
+from firebase_admin import credentials, firestore
 
 app = Flask(__name__)
-storage_client = storage.Client()
+
+# Lê a chave JSON da variável de ambiente
+cred_dict = json.loads(os.environ.get("FIREBASE_CREDENTIALS"))
+cred = credentials.Certificate(cred_dict)
+firebase_admin.initialize_app(cred)
+
+db = firestore.client()
 
 @app.route("/", methods=["GET"])
 def health_check():
-    return jsonify({"status": "Microsservico Python ativo!"})
+    return jsonify({"status": "Microsservico Python conectado ao Firestore!"})
 
-@app.route("/arquivos", methods=["GET"])
-def listar_arquivos():
-    bucket_name = os.environ.get("BUCKET_NAME")
-    blobs = storage_client.list_blobs(bucket_name)
-    arquivos = [blob.name for blob in blobs]
-    return jsonify({"arquivos_no_bucket": arquivos})
+@app.route("/relatorio", methods=["GET"])
+def gerar_relatorio():
+    docs = db.collection("tarefas").stream()
+    lista = []
+    for doc in docs:
+        item = doc.to_dict()
+        item["id"] = doc.id
+        lista.append(item)
+    return jsonify({
+        "total_tarefas": len(lista),
+        "dados": lista
+    })
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
