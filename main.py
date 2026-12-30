@@ -30,5 +30,30 @@ def gerar_relatorio():
         "dados": lista
     })
 
+@app.route("/processar", methods=["POST", "GET"])
+def processar_pendentes():
+    docs = db.collection("tarefas").where("status", "==", "pendente").stream()
+    processados = []
+
+    @firestore.transactional
+    def atualizar_atomico(transaction, doc_ref):
+        snapshot = doc_ref.get(transaction=transaction)
+        # Só atualiza se o status ainda for 'pendente' dentro da transação
+        if snapshot.exists and snapshot.to_dict().get("status") == "pendente":
+            transaction.update(doc_ref, {"status": "processado"})
+            return True
+        return False
+
+    for doc in docs:
+        transaction = db.transaction()
+        if atualizar_atomico(transaction, doc.reference):
+            processados.append(doc.id)
+
+    return jsonify({
+        "mensagem": "Processamento atomico concluido!",
+        "ids_processados": processados,
+        "total": len(processados)
+    })
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
