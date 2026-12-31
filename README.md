@@ -1,74 +1,71 @@
-# 📊 Parte 2: Microsserviço de Relatórios & Processamento Atômico (Python + Google Cloud Firestore)
+# 📊 Parte 2: Microsserviço de Processamento Atômico & Relatórios (Python + Google Cloud Firestore)
 
-> **📌 Continuação da Arquitetura:** Este repositório representa a **segunda etapa (Parte 2)** do ecossistema em nuvem iniciado na API de Entrada (`api-node-gateway`). Enquanto o serviço em Node.js cuida da recepção e gravação rápida dos dados, este microsserviço em **Python** dá continuidade ao fluxo, processando tarefas pendentes de forma atômica e entregando relatórios gerenciais consolidados.
-
----
-
-## 💡 Como este projeto ajuda na prática (O Problema de Negócio Resolvido)
-
-Em sistemas reais que crescem rápido, usar a mesma aplicação para cadastrar pedidos, processar filas e gerar relatórios pesados causa lentidão, gargalos e risco de processamento duplicado.
-
-**Como este microsserviço resolve isso:**
-* **Separação de Carga (CQRS na prática):** Ao isolar o processamento e a geração de relatórios neste serviço em Python, o sistema de entrada (Node.js) continua leve e disponível para receber requisições sem travamentos.
-* **Idempotência e Processamento Seguro (Transações Atômicas):** Na rota `/processar`, o serviço utiliza transações nativas do Firestore (`@firestore.transactional`) para ler e alterar o status de `pendente` para `processado` de forma indivisível. Isso evita condições de corrida (*race conditions*) e duplicidade caso ocorram tentativas repetidas (*retries*) ou acessos simultâneos.
-* **Visibilidade em Tempo Real:** Permite que gestores, dashboards ou outros sistemas consultem o total de tarefas registradas e o status atualizado de cada item diretamente da nuvem.
+> **📌 Continuação da Arquitetura:** Este repositório representa a **segunda etapa (Parte 2)** do ecossistema iniciado na API Gateway em Node.js (`api-node-gateway`). Enquanto o Node.js atua na linha de frente gravando os registros, este microsserviço em **Python** processa as tarefas pendentes de forma atômica, impede duplicidade e entrega relatórios consolidados em JSON.
 
 ---
 
-## 🏗️ Fluxo Completo da Arquitetura (Onde o Python entra)
+## 💡 Como este projeto ajuda na prática
+Em sistemas distribuídos, misturar cadastro rápido com rotinas de processamento e relatórios pesados gera lentidão e risco de falhas. Separando essa responsabilidade neste serviço em Python, o sistema ganha escalabilidade, tolerância a falhas e segurança contra processamento duplicado.
+
+---
+
+## 🏗️ Arquitetura Atual em Produção
 
 ```text
 [ ETAPA 1: Entrada ]                         [ ETAPA 2: Processamento & Relatórios ]
-API Gateway (Node.js)                        Microsserviço Analítico (Python)
+API Gateway (Node.js)                        Microsserviço Analítico (Python + Gunicorn)
          │                                                   ▲
-         ▼ (1. Grava tarefas como 'pendente')                │ (2. Processa atomicamente e lê dados)
-         └──────────► [ Google Cloud Firestore (NoSQL) ] ────┘
+         ▼ (1. Grava tarefas como 'pendente')                │ (2. Valida x-api-key + Rate Limit)
+         └──────────► [ Google Cloud Firestore (NoSQL) ] ────┤ (3. Processa com Transação Atômica)
                                                              │
-                                                             ▼ (3. Entrega o relatório JSON)
+                                                             ▼ (4. Entrega relatório consolidado)
                                                     [ Gestor / Dashboard ]
 ```
 
 ---
 
-## 🛠️ Tecnologias e Ferramentas Utilizadas
+## 📈 Evolução do Projeto: As 3 Etapas (Do Problema ao Resultado)
+
+Este microsserviço passou por **3 evoluções técnicas** desde a sua concepção inicial até a versão blindada em produção:
+
+### Etapa 1: Arquitetura Poliglota e Servidor WSGI de Produção
+* **O Problema / Defeito:** Era necessário ler e consolidar os dados gravados pela API Node.js sem criar conflitos no banco e sem depender do servidor embutido do Flask (que não é seguro nem suporta múltiplas conexões simultâneas em nuvem). Além disso, as credenciais do Google Cloud precisavam ficar fora do repositório público.
+* **A Solução:** Conectei o Python ao mesmo **Google Cloud Firestore** via `firebase-admin` SDK, carregando a chave da *Service Account* em memória através da variável de ambiente `FIREBASE_CREDENTIALS`. Para suportar tráfego real no Render, configurei o servidor WSGI **Gunicorn** (`gunicorn main:app`) com deploy contínuo pelo GitHub.
+* **O Resultado:** Interoperabilidade completa entre Node.js (escrita) e Python (leitura) sobre a mesma fonte de dados na nuvem, rodando a custo zero.
+
+### Etapa 2: Idempotência e Transações Atômicas (Prevenção de Duplicidade)
+* **O Problema / Defeito:** Inicialmente, o serviço apenas listava documentos (`/relatorio`). Ao evoluir para processar tarefas pendentes, surgiu um risco crítico de sistemas distribuídos: se duas requisições chegassem ao mesmo tempo ou ocorresse uma nova tentativa automática (*retry*) por falha de rede, o mesmo registro poderia ser processado **duas vezes**.
+* **A Solução:** Implementei a rota `/processar` utilizando transações nativas do Firestore (`@firestore.transactional`). Dentro da transação, o sistema lê o documento, verifica se `status == "pendente"` e atualiza para `"processado"` em uma operação única e indivisível.
+* **O Resultado:** Garantia real de **idempotência** e controle de concorrência — em testes sucessivos (*retries*), registros já processados são ignorados automaticamente, eliminando duplicações.
+
+### Etapa 3: Blindagem de Segurança (API Key + Rate Limiting)
+* **O Problema / Defeito:** As rotas `/relatorio` e `/processar` estavam abertas publicamente na web, permitindo que qualquer pessoa disparasse o processamento em lote ou consumisse toda a cota gratuita de leituras do Firestore.
+* **A Solução:** Adicionei duas camadas de proteção direta na aplicação:
+  1. **Decorator de Autenticação (`@exigir_api_key`):** Valida a chave secreta enviada no cabeçalho `x-api-key` (ou query string `key`) contra a variável de ambiente `API_SECRET_KEY`, rejeitando acessos sem credencial com HTTP `401 Unauthorized`.
+  2. **Rate Limiting (`Flask-Limiter`):** Restringe o tráfego a **15 requisições por minuto por IP**, mitigando ataques de força bruta, robôs e loops acidentais.
+* **O Resultado:** Microsserviço protegido contra acessos não autorizados e abuso de requisições, pronto para operar com segurança em ambiente de produção.
+
+---
+
+## 🛠️ Stack e Ferramentas Utilizadas
 
 * **Linguagem & Framework Web:** Python 3 + Flask
-* **Servidor WSGI de Produção:** Gunicorn (`gunicorn main:app`)
-* **Banco de Dados Compartilhado:** Google Cloud Firestore (via `firebase-admin` SDK para Python)
-* **Controle de Concorrência:** Firestore Transactions (`@firestore.transactional`) para garantia de idempotência
-* **Hospedagem & CI/CD:** Render conectado ao GitHub (deploy automático a cada commit na branch `main`)
-* **Segurança:** Autenticação via *Service Account* do Google Cloud injetada via Variável de Ambiente (`FIREBASE_CREDENTIALS`)
-
----
-
-## 📋 Etapas de Construção e Implantação
-
-1. **Conexão com a Fonte Única de Verdade (Firestore):** Configuração do SDK `firebase-admin` em Python apontando para a mesma instância do Google Cloud Firestore alimentada pela API Node.js, garantindo sincronia imediata entre escrita e leitura.
-2. **Processamento Atômico de Tarefas (`/processar`):** Implementação de rotina transacional que filtra registros com `status == "pendente"` e atualiza o estado de forma atômica, impedindo processamento duplicado em caso de falha de rede ou concorrência.
-3. **Consolidação de Relatórios (`/relatorio`):** Desenvolvimento da rota que realiza o *streaming* de todos os documentos da coleção `tarefas`, anexa os IDs únicos e retorna o total geral e os dados estruturados.
-4. **Preparação para Ambiente de Produção:** Configuração do `requirements.txt` e substituição do servidor local do Flask pelo **Gunicorn**, garantindo estabilidade na nuvem.
-5. **Automação de Deploy e Segurança:** Integração contínua com o GitHub no Render e carregamento dinâmico das credenciais do Google Cloud via variáveis de ambiente.
-
----
-
-## 🧩 Problemas Técnicos Resolvidos na Implantação
-
-* **Prevenção de Duplicidade em Cenários de Retry (Idempotência):** Para evitar que duas requisições simultâneas processem o mesmo registro no banco NoSQL, foi aplicada a camada transacional do Firestore (`@firestore.transactional`), garantindo que a leitura e a mudança de status ocorram como uma operação única e segura.
-* **Compartilhamento Seguro entre Microsserviços:** Integração entre serviços escritos em linguagens diferentes (Node.js e Python) compartilhando a mesma coleção e a mesma *Service Account* com permissões controladas.
-* **Estabilidade do Servidor Python em Nuvem:** Uso do **Gunicorn** (`gunicorn main:app`) vinculado dinamicamente à porta da nuvem (`PORT`) no lugar do servidor de desenvolvimento do Flask.
-* **Proteção de Credenciais Sensíveis:** Carregamento da chave privada `.json` do Google Cloud diretamente da memória do servidor (`json.loads(os.environ.get("FIREBASE_CREDENTIALS"))`), sem expor segredos no histórico do Git.
+* **Servidor de Produção:** Gunicorn (`gunicorn main:app`)
+* **Banco de Dados & Concorrência:** Google Cloud Firestore + `@firestore.transactional` (Idempotência)
+* **Segurança:** Decorator customizado de `API Key` + `Flask-Limiter` (Rate Limiting)
+* **Hospedagem & CI/CD:** Render + GitHub (deploy automático a cada commit na branch `main`)
 
 ---
 
 ## 🔌 Endpoints Disponíveis
 
-| Método | Rota | Descrição |
-| :--- | :--- | :--- |
-| `GET` | `/` | Verifica se o microsserviço Python está ativo e autenticado no Firestore. |
-| `GET` / `POST` | `/processar` | Busca tarefas com status `pendente` e as marca como `processado` usando transação atômica. |
-| `GET` | `/relatorio` | Lê toda a coleção `tarefas` e retorna a contagem total e a lista completa em JSON. |
+| Método | Rota | Autenticação | Descrição |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/` | Pública | Health check confirmando que o serviço Python blindado está ativo. |
+| `GET` / `POST` | `/processar` | Exige `API Key` | Busca tarefas `pendente` e as atualiza para `processado` via transação atômica. |
+| `GET` | `/relatorio` | Exige `API Key` | Lê toda a coleção `tarefas` e retorna o total e a lista completa em JSON. |
 
 ---
 
 ## 🔗 Etapa Anterior do Projeto
-* **Parte 1 (Ingestão & Escrita):** Acesse o repositório `api-node-gateway` para ver a API em Node.js responsável por receber e gravar os dados que este serviço processa.
+* **Parte 1 (Ingestão & Escrita):** Acesse `api-node-gateway` para visualizar a API em Node.js responsável pela entrada e gravação dos dados.
